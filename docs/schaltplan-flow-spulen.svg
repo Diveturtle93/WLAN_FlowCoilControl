@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="850" viewBox="0 0 1080 850">
+  <style>
+    text { font-family: Arial, sans-serif; fill: #17212b; }
+    .title { font-size: 26px; font-weight: bold; }
+    .heading { font-size: 20px; font-weight: bold; }
+    .mono { font-family: Consolas, "Courier New", monospace; font-size: 18px; }
+    .note { font-size: 15px; }
+    .panel { fill: #ffffff; stroke: #445566; stroke-width: 2; }
+    .noteBox { fill: #fff8df; stroke: #b58b22; stroke-width: 1.5; }
+  </style>
+
+  <rect x="0" y="0" width="1080" height="850" fill="#f3f6f8"/>
+  <text x="40" y="48" class="title">ESP-01S: Durchflusssensor + zwei gemeinsam geschaltete Spulen</text>
+  <text x="40" y="77" class="note">Uebersicht. GPIO0 misst Impulse, GPIO2 schaltet den gemeinsamen Spulentreiber aktiv-HIGH.</text>
+
+  <rect x="35" y="105" width="1010" height="250" rx="10" class="panel"/>
+  <text x="60" y="140" class="heading">1. Durchflusssensor an GPIO0</text>
+  <text x="70" y="190" class="mono">3V3 ---[R1 10k]---+--- GPIO0 (ESP-01S)</text>
+  <text x="290" y="222" class="mono">+--- OUT (Sensor, Open Collector)</text>
+  <text x="70" y="270" class="mono">GND ---------------- GND (ESP + Sensor)</text>
+  <text x="70" y="310" class="mono">Sensor V+ ---------- Versorgung laut Datenblatt</text>
+  <text x="665" y="270" class="note">R1 ist der externe Pull-up auf 3,3 V.</text>
+  <text x="665" y="295" class="note">GPIO0 muss beim Booten HIGH sein.</text>
+  <text x="665" y="320" class="note">5-V-Push-Pull-Ausgang? Pegelwandler verwenden.</text>
+
+  <rect x="35" y="375" width="1010" height="420" rx="10" class="panel"/>
+  <text x="60" y="410" class="heading">2. GPIO2: gemeinsamer aktiv-HIGH-Spulentreiber</text>
+  <text x="70" y="455" class="mono">GPIO2 (ESP-01S) ---> Eingang des Spulentreibers</text>
+  <text x="70" y="487" class="mono">LOW = AUS (nach setup), HIGH = EIN</text>
+  <text x="70" y="535" class="mono">Spulentreiber ---> Spule 1 und Spule 2 parallel</text>
+  <text x="70" y="575" class="note">Treiber und Versorgung fuer den Gesamtstrom beider Spulen auslegen.</text>
+  <text x="70" y="605" class="note">Bei DC-Spulen je Spule eine passende Freilaufdiode vorsehen.</text>
+  <text x="70" y="635" class="note">Spulen niemals direkt an einen GPIO anschliessen.</text>
+
+  <rect x="60" y="675" width="555" height="88" rx="7" class="noteBox"/>
+  <text x="78" y="704" class="note" font-weight="bold">Boot-Verhalten / wichtige Sperre</text>
+  <text x="78" y="730" class="note">GPIO2 muss waehrend Reset HIGH sein; der Treiber kann einschalten.</text>
+  <text x="78" y="752" class="note">Externe Sperre bis nach der Sketch-Initialisierung erforderlich.</text>
+
+  <text x="60" y="820" class="note">Treiber, Dioden, Leitungen und Netzteil passend zum Spulenstrom auslegen. ESP, Sensor und Spulenversorgung: gemeinsame GND.</text>
+</svg>
