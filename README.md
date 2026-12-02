@@ -1,54 +1,94 @@
 # ESP8266-01S Steuerung
 
-Das Projekt verwendet denselben Sketch in zwei PlatformIO-Profilen für ESP-01S-Geräte:
+Dieses Projekt steuert ESP-01S-Geräte mit zwei PlatformIO-Profilen.
+Das Tasterprofil meldet einen lokalen Tastenzustand, das Durchfluss-/Spulenprofil zählt Sensorimpulse und schaltet zwei gemeinsam arbeitende Magnetspulen.
 
-- `esp01_button`: ein ESP-01S liest einen Taster ein.
-- `esp01_flow_coil`: ein ESP-01S zählt Durchflussimpulse und schaltet zwei gemeinsam arbeitende Magnetspulen über einen gemeinsamen Steuerausgang.
+1. [Hardware](#hardware)
+2. [Bauen und Flashen](#bauen-und-flashen)
+3. [Schnittstellen](#schnittstellen)
+4. [Hinweise](#hinweise)
+5. [Abhängigkeiten](#abhängigkeiten)
+6. [Lizenz](#lizenz)
 
-Der ESP-01S stellt GPIO0 und GPIO2 heraus. Im Profil `esp01_flow_coil` zählt GPIO0 die Impulse des Durchflusssensors und GPIO2 steuert den Treiber für zwei gemeinsam geschaltete Magnetspulen. Die Spulen werden gemeinsam ein- und ausgeschaltet, nicht unabhängig voneinander.
+## Hardware
 
-## Einrichten
+| Profil | Mikrocontroller | Eingänge | Ausgang |
+|---|---|---|---|
+| `esp01_button` | ESP-01S | GPIO2, Taster gegen GND | keine Last |
+| `esp01_flow_coil` | ESP-01S | GPIO0 Durchfluss, GPIO3 optionaler Taster | GPIO2, gemeinsamer aktiv-HIGH-Spulentreiber |
+
+Beim Tasterprofil verwendet der ESP-01S die feste IP `192.168.1.3`.
+Beim Durchfluss-/Spulenprofil verwendet der ESP `192.168.1.4`.
+Gateway und DNS sind `192.168.1.1`, das Subnetz ist `255.255.255.0`.
+
+## Bauen und Flashen
 
 1. `include/secrets.example.h` nach `include/secrets.h` kopieren.
-2. In `include/secrets.h` die WLAN-Daten eintragen. Die Geräte verwenden feste IP-Adressen: Taster `192.168.178.71`, Durchfluss-/Ventilgerät `192.168.178.72`. Diese Datei ist von Git ausgeschlossen.
+2. In `include/secrets.h` WLAN-Name und WLAN-Passwort eintragen.
 3. Das Projekt in VS Code mit PlatformIO öffnen.
-4. `esp01_button` für das Tastergerät oder `esp01_flow_coil` für das Durchfluss-/Spulengerät bauen und flashen.
-5. Für beide Geräte dasselbe WLAN verwenden. Die Gerätenamen sind `esp01-button` und `esp01-flow-coil`. Der ESP-01S benötigt ein 2,4-GHz-WLAN.
+4. `esp01_button` oder `esp01_flow_coil` auswählen.
+5. Das ausgewählte Profil bauen und auf den ESP-01S flashen.
+6. Beide Geräte mit demselben 2,4-GHz-WLAN verbinden.
 
-## Browser-Aufrufe
+Die Gerätenamen sind `esp01-button` und `esp01-flow-coil`.
+Die Datei `include/secrets.h` enthält vertrauliche Daten und ist von Git ausgeschlossen.
 
-Die Aufrufe sind für ein vertrauenswürdiges lokales WLAN gedacht und haben derzeit keine Authentifizierung. Nicht direkt ins Internet freigeben.
+## Schnittstellen
 
-- `http://<ESP-IP>/` öffnet die kleine Statusseite. Auf dem Durchfluss-/Spulen-ESP zeigt sie Drehzahl und Ventilstatus; auf dem Taster-ESP zeigt sie dessen lokalen Zustand. Die Werte werden einmal pro Sekunde aktualisiert.
-- `GET http://<ESP-IP>/isAlive` ist die einfache Erreichbarkeitsprüfung. Bei Erfolg antwortet der ESP mit HTTP 200 und dem Text `alive`.
-- `GET /button` liefert auf dem Taster-ESP `ja` oder `nein` als Klartext.
-- `GET /button` liefert auf dem Durchfluss-/Spulen-ESP ebenfalls `ja` oder `nein`, wenn der optionale Taster an GPIO3 gedrückt wird.
-- `GET /drehzahl` liefert auf dem Durchfluss-/Spulen-ESP die aktuelle Frequenz als Klartext, z. B. `12.0 Hz`.
-- `GET /setcoil?state=on` schaltet das gemeinsame Magnetventil ein; `GET /setcoil?state=off` schaltet es aus. Die Antwort ist Klartext.
-- `GET /status` liefert den Status für die interne Aktualisierung der Statusseite.
+Die HTTP-Aufrufe sind für ein vertrauenswürdiges lokales WLAN gedacht und verwenden keine Authentifizierung.
 
-Die Frequenz wird als Impulse pro Sekunde (Hz) in Messintervallen von etwa einer Sekunde berechnet. Das ist noch kein Durchfluss in L/min; dafür wäre der Kalibrierfaktor des konkreten Sensors nötig.
+| Methode und Pfad | Antwort |
+|---|---|
+| `GET /` | Statusseite mit einmal pro Sekunde aktualisierten Werten |
+| `GET /isAlive` | HTTP 200 mit `alive` |
+| `GET /button` | Tasterstatus als `ja` oder `nein` |
+| `GET /drehzahl` | Frequenz im Durchflussprofil, beispielsweise `12.0 Hz` |
+| `GET /drehzahl/min` | Minimal gemessene Frequenz seit dem Start |
+| `GET /drehzahl/max` | Maximal gemessene Frequenz seit dem Start |
+| `GET /setcoil?state=on&seconds=<1-60>` | Magnetventil für 1 bis 60 Sekunden einschalten |
+| `GET /setcoil?state=off` | Magnetventil sofort ausschalten |
+| `GET /status` | Status als Zeilen im Format `Schlüssel=Wert` |
 
-Beispiele:
+Die Befehlsrouten liefern Klartext.
+
+| Statuscode | Bedeutung |
+|---|---|
+| `200` | Befehl erfolgreich ausgeführt |
+| `400` | `state` oder `seconds` ist ungültig |
+| `429` | Einschalten während der 60-sekündigen Neustartsperre gesperrt |
+| `404` | Angeforderte Route nicht vorhanden |
+
+Die Frequenz ist ein Impulswert pro Sekunde und wird in Intervallen von ungefähr einer Sekunde berechnet.
+Ohne Sensor-Kalibrierfaktor ist daraus keine Durchflussmenge in L/min ableitbar.
+
+Beispielaufrufe:
 
 ```text
-curl http://<ESP-IP>/
-curl http://<ESP-IP>/isAlive
-curl http://<Taster-IP>/button
-curl http://<Durchfluss-und-Ventil-IP>/drehzahl
-curl "http://<Durchfluss-und-Ventil-IP>/setcoil?state=on"
-curl "http://<Durchfluss-und-Ventil-IP>/setcoil?state=off"
+curl http://192.168.1.3/button
+curl http://192.168.1.4/drehzahl
+curl http://192.168.1.4/drehzahl/min
+curl http://192.168.1.4/drehzahl/max
+curl "http://192.168.1.4/setcoil?state=on&seconds=60"
+curl "http://192.168.1.4/setcoil?state=off"
 ```
 
-## Pinbelegung und elektrische Sicherheit
+## Hinweise
 
-- Tasterprofil, GPIO2: Taster gegen GND, interner Pull-up aktiviert.
-- Durchfluss-/Spulenprofil, GPIO0: Durchflusssensor, Impulszählung an der fallenden Flanke; interner Pull-up aktiviert.
-- Durchfluss-/Spulenprofil, GPIO2: gemeinsames Steuersignal für beide Spulen. Im Sketch gilt HIGH = EIN und LOW = AUS.
-- Durchfluss-/Spulenprofil, GPIO3 (RX): optionaler Taster gegen GND; interner Pull-up aktiviert. Während des Betriebs wird GPIO3 als Eingang genutzt. Beim Flashen über die serielle Schnittstelle muss die externe Hardware den GPIO3-Eingang nicht stören.
+- GPIO0 und GPIO2 können das Booten beeinflussen. GPIO0 muss beim Start HIGH sein und darf den ESP nicht auf LOW ziehen.
+- GPIO2 ist beim Reset aktiv-HIGH. Eine externe Hardware-Sperre muss den Spulentreiber bis zur vollständigen Initialisierung sicher deaktivieren.
+- Die Spulen dürfen nicht direkt an einen GPIO angeschlossen werden. Der Treiber muss für den Gesamtstrom ausgelegt sein.
+- Bei DC-Spulen ist je Spule eine passende Freilaufdiode vorzusehen.
+- Die Anschlussübersicht liegt unter [docs/schaltplan-flow-spulen.svg](docs/schaltplan-flow-spulen.svg).
 
-GPIO0 und GPIO2 sind Boot-Strapping-Pins und müssen beim Reset HIGH sein. Das hat beim Durchfluss-/Spulenprofil eine wichtige Folge: Der aktiv-HIGH-Spulentreiber kann bereits während Reset und vor dem Start des Sketches ein HIGH an GPIO2 sehen. `setup()` setzt GPIO2 erst danach auf LOW (Spulen AUS). Eine externe Hardware-Sperre muss den Treiber deshalb während Reset/Start und bis zur Initialisierung sicher deaktivieren. Das lässt sich nicht allein durch Software garantieren. Prüfe den sicheren AUS-Zustand bei Einschalten und Reset, bevor die Spulen angeschlossen werden.
+## Abhängigkeiten
 
-Spulen niemals direkt an einen GPIO anschließen. Der Treiber und die Versorgung müssen für den Gesamtstrom beider Spulen ausgelegt sein; bei DC-Spulen ist je Spule eine geeignete Freilaufdiode vorzusehen. Beim Tasterprofil darf der Taster an GPIO2 beim Einschalten nicht gedrückt sein. Beim Durchfluss-/Spulenprofil darf der Durchflusssensor GPIO0 beim Start nicht auf LOW ziehen, da das den ESP-Start verhindern kann. Der Sensorausgang muss ESP-kompatibel sein (maximal 3,3 V am GPIO); bei Open-Collector-Ausgang den Pull-up berücksichtigen. Je nach Sensor kann statt `FALLING` die Flanke `RISING` passend sein.
+| Abhängigkeit | Zweck |
+|---|---|
+| `Arduino.h` | Arduino-Core-API |
+| `ESP8266WiFi.h` | WLAN-Verbindung |
+| `ESP8266WebServer.h` | HTTP-Server |
+| `secrets.h` | WLAN-Zugangsdaten |
 
-Eine Anschlussübersicht für das Durchfluss-/Spulengerät liegt unter [docs/schaltplan-flow-spulen.svg](docs/schaltplan-flow-spulen.svg). Sie zeigt die Signalzuordnung und das Boot-Verhalten, nicht die Dimensionierung oder ein vollständiges Treiberschaltbild.
+## Lizenz
+
+Dieses Projekt steht unter der [GPL-3.0-Lizenz](LICENSE).

@@ -1,30 +1,52 @@
+//----------------------------------------------------------------------
+// Titel	:	main.cpp
+//----------------------------------------------------------------------
+// Sprache	:	C++
+// Datum	:	01.12.2026
+// Autor	:	Diveturtle93
+// Projekt	:	WLAN_FlowCoilControl
+// Quelle	:
+//----------------------------------------------------------------------
+
+// Einfuegen der eigenen Include-Dateien
+//----------------------------------------------------------------------
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
-#include "secrets.h"
 
+#include "secrets.h"
+//----------------------------------------------------------------------
+
+// Konfigurationspruefung
+//----------------------------------------------------------------------
 #if defined(DEVICE_ROLE_BUTTON) == defined(DEVICE_ROLE_FLOW_COIL)
 #error "Select exactly one device role in platformio.ini"
 #endif
+//----------------------------------------------------------------------
 
-namespace {
-
+namespace
+{
+	// Konstanten definieren
+	//----------------------------------------------------------------------
 #if defined(DEVICE_ROLE_BUTTON)
-constexpr char deviceName[] = "esp01-button";
-constexpr uint8_t buttonPin = 2;
+	constexpr char deviceName[] = "esp01-button";
+	constexpr uint8_t buttonPin = 0;
+	constexpr uint8_t staticIpLastOctet = 3;
 #else
-constexpr char deviceName[] = "esp01-flow-coil";
-constexpr uint8_t flowPin = 0;
-constexpr uint8_t coilPin = 2;
-constexpr uint8_t buttonPin = 3;
+	constexpr char deviceName[] = "esp01-flow-coil";
+	constexpr uint8_t flowPin = 2;
+	constexpr uint8_t coilPin = 0;
+	constexpr uint8_t buttonPin = 3;
+	constexpr uint8_t staticIpLastOctet = 4;
 #endif
 
-constexpr uint32_t buttonDebounceMs = 30;
-constexpr uint32_t wifiRetryMs = 15000;
-constexpr uint32_t coilRestartDelayMs = 60000;
+	constexpr uint32_t BUTTON_DEBOUNCE_MS = 30;
+	constexpr uint32_t WIFI_RETRY_MS = 15000;
+	constexpr uint32_t COIL_RESTART_DELAY_MS = 60000;
+	//----------------------------------------------------------------------
 
-ESP8266WebServer server(80);
-const char indexHtml[] PROGMEM = R"rawliteral(
+	ESP8266WebServer server(80);
+	const char indexHtml[] PROGMEM = R"rawliteral(
 <!doctype html>
 <html lang="de">
 <head>
@@ -47,7 +69,9 @@ const char indexHtml[] PROGMEM = R"rawliteral(
     <h2>Taster</h2><div id="buttonValue" class="value">—</div>
   </section>
   <section id="flowCard" class="card" hidden>
-    <h2>Durchflusssensor</h2><div id="flowValue" class="value">— Hz</div>
+    <h2>Durchflusssensor</h2>
+    <div id="flowValue" class="value">— Hz</div>
+    <div id="flowMinMax" class="muted">Minimum: — Hz · Maximum: — Hz</div>
   </section>
   <section id="valveCard" class="card" hidden>
     <h2>Magnetventil</h2><div id="valveValue" class="value">—</div>
@@ -80,6 +104,8 @@ const char indexHtml[] PROGMEM = R"rawliteral(
         if (data.flowFrequencyHz) {
           document.getElementById('flowCard').hidden = false;
           document.getElementById('flowValue').textContent = data.flowFrequencyHz;
+          document.getElementById('flowMinMax').textContent =
+            'Minimum: ' + data.flowFrequencyMinHz + ' · Maximum: ' + data.flowFrequencyMaxHz;
         }
         if ('coilOn' in data) {
           document.getElementById('valveCard').hidden = false;
@@ -130,258 +156,384 @@ const char indexHtml[] PROGMEM = R"rawliteral(
 </html>
 )rawliteral";
 
+	// Variablen definieren
+	//----------------------------------------------------------------------
 #if defined(DEVICE_ROLE_FLOW_COIL)
-volatile uint32_t flowPulses = 0;
-float flowFrequencyHz = 0.0f;
-uint32_t lastRateUpdate = 0;
-uint32_t lastRatePulseCount = 0;
+	volatile uint32_t flowPulses = 0;
+	float flowFrequencyHz = 0.0f;
+	float flowFrequencyMinHz = 0.0f;
+	float flowFrequencyMaxHz = 0.0f;
+	bool flowMinMaxInitialized = false;
+	uint32_t lastRateUpdate = 0;
+	uint32_t lastRatePulseCount = 0;
 #endif
-uint32_t lastWifiAttempt = 0;
-bool staticIpConfigured = false;
-uint32_t lastButtonChange = 0;
-bool lastButtonReading = HIGH;
-bool buttonPressed = false;
-
+	uint32_t lastWifiAttempt = 0;
+	bool staticIpConfigured = false;
+	uint32_t lastButtonChange = 0;
+	bool lastButtonReading = HIGH;
+	bool buttonPressed = false;
 #if defined(DEVICE_ROLE_FLOW_COIL)
-void IRAM_ATTR countFlowPulse() {
-  ++flowPulses;
-}
-
-uint32_t pulseCountSnapshot() {
-  noInterrupts();
-  const uint32_t count = flowPulses;
-  interrupts();
-  return count;
-}
-
-void updateFlowRate() {
-  const uint32_t now = millis();
-  const uint32_t elapsed = now - lastRateUpdate;
-  if (elapsed < 1000) {
-    return;
-  }
-
-  const uint32_t count = pulseCountSnapshot();
-  flowFrequencyHz = (count - lastRatePulseCount) * 1000.0f / elapsed;
-  lastRatePulseCount = count;
-  lastRateUpdate = now;
-}
-
-bool coilIsOn() {
-  return digitalRead(coilPin) == HIGH;
-}
-
-bool coilTimerActive = false;
-uint32_t coilOffAtMs = 0;
-bool coilRestartLocked = false;
-uint32_t coilRestartAllowedAtMs = 0;
-
-void setCoil(bool on) {
-  digitalWrite(coilPin, on ? HIGH : LOW);
-}
-
-void startCoilTimer(uint32_t seconds) {
-  setCoil(true);
-  coilTimerActive = true;
-  coilOffAtMs = millis() + seconds * 1000UL;
-}
-
-void stopCoilTimer() {
-  coilTimerActive = false;
-  coilOffAtMs = 0;
-  setCoil(false);
-  coilRestartLocked = true;
-  coilRestartAllowedAtMs = millis() + coilRestartDelayMs;
-}
-
-uint32_t coilRemainingSeconds() {
-  if (!coilTimerActive) {
-    return 0;
-  }
-
-  const int32_t remainingMs = static_cast<int32_t>(coilOffAtMs - millis());
-  if (remainingMs <= 0) {
-    return 0;
-  }
-  return (static_cast<uint32_t>(remainingMs) + 999) / 1000;
-}
-
-uint32_t coilRestartRemainingSeconds() {
-  if (!coilRestartLocked) {
-    return 0;
-  }
-
-  const int32_t remainingMs =
-      static_cast<int32_t>(coilRestartAllowedAtMs - millis());
-  if (remainingMs <= 0) {
-    coilRestartLocked = false;
-    return 0;
-  }
-  return (static_cast<uint32_t>(remainingMs) + 999) / 1000;
-}
-
+	bool coilTimerActive = false;
+	uint32_t coilOffAtMs = 0;
+	bool coilRestartLocked = false;
+	uint32_t coilRestartAllowedAtMs = 0;
 #endif
-
-void handleStatus() {
-  String body = String("device=") + deviceName +
-      "\nwifi=" + (WiFi.status() == WL_CONNECTED ? "connected" : "disconnected") +
-      "\nip=" + WiFi.localIP().toString() +
-      "\nstaticIpConfigured=" + (staticIpConfigured ? "ja" : "nein");
-  body += String("\nbuttonPressed=") +
-      (buttonPressed ? "ja" : "nein");
-#if defined(DEVICE_ROLE_FLOW_COIL)
-  body += String("\nflowPulses=") + String(pulseCountSnapshot()) +
-      "\nflowFrequencyHz=" + String(flowFrequencyHz, 1) + " Hz" +
-      "\ncoilOn=" + (coilIsOn() ? "ja" : "nein") +
-      "\ncoilTimerActive=" + (coilTimerActive ? "ja" : "nein") +
-      "\ncoilRemainingSeconds=" + String(coilRemainingSeconds()) +
-      "\ncoilRestartRemainingSeconds=" + String(coilRestartRemainingSeconds());
-#endif
-  server.send(200, "text/plain; charset=utf-8", body);
-}
-
-void handleButtonStatus() {
-  server.send(200, "text/plain; charset=utf-8",
-              buttonPressed ? "ja" : "nein");
-}
+	//----------------------------------------------------------------------
 
 #if defined(DEVICE_ROLE_FLOW_COIL)
-void handleFlowRate() {
-  server.send(200, "text/plain; charset=utf-8",
-              String(flowFrequencyHz, 1) + " Hz");
-}
+	// Durchflussimpuls zaehlen
+	//----------------------------------------------------------------------
+	void IRAM_ATTR countFlowPulse (void)
+	{
+		++flowPulses;
+	}
+	//----------------------------------------------------------------------
 
-void handleSetCoil() {
-  String state = server.arg("state");
-  state.trim();
-  state.toLowerCase();
+	// Durchflussimpulszaehler auslesen
+	//----------------------------------------------------------------------
+	uint32_t pulseCountSnapshot (void)
+	{
+		noInterrupts();
+		const uint32_t count = flowPulses;
+		interrupts();
+		return count;
+	}
+	//----------------------------------------------------------------------
 
-  if (state == "on") {
-    const uint32_t restartRemaining = coilRestartRemainingSeconds();
-    if (restartRemaining > 0) {
-      server.send(429, "text/plain; charset=utf-8",
-                  "Magnetventil gesperrt: erneutes Einschalten erst in " +
-                  String(restartRemaining) + " Sekunden");
-      return;
-    }
+	// Aktuelle Durchflussrate aktualisieren
+	//----------------------------------------------------------------------
+	void updateFlowRate (void)
+	{
+		const uint32_t now = millis();
+		const uint32_t elapsed = now - lastRateUpdate;
+		if (elapsed < 1000)
+		{
+			return;
+		}
 
-    const String secondsArg = server.arg("seconds");
-    char *end = nullptr;
-    const unsigned long seconds = strtoul(secondsArg.c_str(), &end, 10);
-    if (secondsArg.length() == 0 ||
-        end == secondsArg.c_str() ||
-        *end != '\0' ||
-        seconds < 1 ||
-        seconds > 60UL) {
-      server.send(400, "text/plain; charset=utf-8",
-                  "Ungueltiger Wert: seconds muss zwischen 1 und 60 liegen");
-      return;
-    }
-    startCoilTimer(static_cast<uint32_t>(seconds));
-  } else if (state == "off") {
-    stopCoilTimer();
-  } else {
-    server.send(400, "text/plain; charset=utf-8",
-                "Ungueltiger Wert: state muss on oder off sein");
-    return;
-  }
+		const uint32_t count = pulseCountSnapshot();
+		flowFrequencyHz = (count - lastRatePulseCount) * 1000.0f / elapsed;
+		if (!flowMinMaxInitialized)
+		{
+			flowFrequencyMinHz = flowFrequencyHz;
+			flowFrequencyMaxHz = flowFrequencyHz;
+			flowMinMaxInitialized = true;
+		}
+		else
+		{
+			if (flowFrequencyHz < flowFrequencyMinHz)
+			{
+				flowFrequencyMinHz = flowFrequencyHz;
+			}
+			if (flowFrequencyHz > flowFrequencyMaxHz)
+			{
+				flowFrequencyMaxHz = flowFrequencyHz;
+			}
+		}
+		lastRatePulseCount = count;
+		lastRateUpdate = now;
+	}
+	//----------------------------------------------------------------------
 
-  String response = coilIsOn() ? "Magnetventil ein" : "Magnetventil aus";
-  if (coilTimerActive) {
-    response += " (" + String(coilRemainingSeconds()) + " Sekunden verbleibend)";
-  }
-  server.send(200, "text/plain; charset=utf-8", response);
-}
+	// Zustand des Magnetventils auslesen
+	//----------------------------------------------------------------------
+	bool coilIsOn (void)
+	{
+		return digitalRead(coilPin) == HIGH;
+	}
+	//----------------------------------------------------------------------
+
+	// Magnetventil schalten
+	//----------------------------------------------------------------------
+	void setCoil (bool on)
+	{
+		digitalWrite(coilPin, on ? HIGH : LOW);
+	}
+	//----------------------------------------------------------------------
+
+	// Magnetventiltimer starten
+	//----------------------------------------------------------------------
+	void startCoilTimer (uint32_t seconds)
+	{
+		setCoil(true);
+		coilTimerActive = true;
+		coilOffAtMs = millis() + seconds * 1000UL;
+	}
+	//----------------------------------------------------------------------
+
+	// Magnetventiltimer stoppen
+	//----------------------------------------------------------------------
+	void stopCoilTimer (void)
+	{
+		coilTimerActive = false;
+		coilOffAtMs = 0;
+		setCoil(false);
+		coilRestartLocked = true;
+		coilRestartAllowedAtMs = millis() + COIL_RESTART_DELAY_MS;
+	}
+	//----------------------------------------------------------------------
+
+	// Verbleibende Einschaltzeit ermitteln
+	//----------------------------------------------------------------------
+	uint32_t coilRemainingSeconds (void)
+	{
+		if (!coilTimerActive)
+		{
+			return 0;
+		}
+
+		const int32_t remainingMs = static_cast<int32_t>(coilOffAtMs - millis());
+		if (remainingMs <= 0)
+		{
+			return 0;
+		}
+		return (static_cast<uint32_t>(remainingMs) + 999) / 1000;
+	}
+	//----------------------------------------------------------------------
+
+	// Verbleibende Neustartsperre ermitteln
+	//----------------------------------------------------------------------
+	uint32_t coilRestartRemainingSeconds (void)
+	{
+		if (!coilRestartLocked)
+		{
+			return 0;
+		}
+
+		const int32_t remainingMs =
+			static_cast<int32_t>(coilRestartAllowedAtMs - millis());
+		if (remainingMs <= 0)
+		{
+			coilRestartLocked = false;
+			return 0;
+		}
+		return (static_cast<uint32_t>(remainingMs) + 999) / 1000;
+	}
+	//----------------------------------------------------------------------
 #endif
 
-void updateButton() {
-  const bool reading = digitalRead(buttonPin);
-  if (reading != lastButtonReading) {
-    lastButtonChange = millis();
-    lastButtonReading = reading;
-  }
-
-  if (millis() - lastButtonChange >= buttonDebounceMs) {
-    buttonPressed = reading == LOW;
-  }
-}
-
-void maintainWifi() {
-  if (WiFi.status() == WL_CONNECTED) {
-    return;
-  }
-
-  if (millis() - lastWifiAttempt >= wifiRetryMs) {
-    lastWifiAttempt = millis();
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  }
-}
-
-}  // namespace
-
-void setup() {
-#if defined(DEVICE_ROLE_BUTTON)
-  pinMode(buttonPin, INPUT_PULLUP);
-#else
-  digitalWrite(coilPin, LOW);
-  pinMode(coilPin, OUTPUT);
-  pinMode(flowPin, INPUT_PULLUP);
-  pinMode(buttonPin, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(flowPin), countFlowPulse, FALLING);
-  lastRateUpdate = millis();
-  lastRatePulseCount = pulseCountSnapshot();
-  lastButtonReading = digitalRead(buttonPin);
-#endif
-
-  WiFi.mode(WIFI_STA);
-  WiFi.persistent(false);
-  WiFi.setAutoReconnect(true);
-  WiFi.setSleepMode(WIFI_NONE_SLEEP);
-  WiFi.hostname(deviceName);
-  WiFi.setOutputPower(20.5f);
-#if defined(DEVICE_ROLE_BUTTON)
-  const IPAddress staticIp(192, 168, 1, 3);
-#else
-  const IPAddress staticIp(192, 168, 1, 4);
-#endif
-  const IPAddress gateway(192, 168, 1, 1);
-  const IPAddress subnet(255, 255, 255, 0);
-  staticIpConfigured = WiFi.config(staticIp, gateway, subnet, gateway);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  lastWifiAttempt = millis();
-
-  server.on("/", HTTP_GET, []() {
-    server.sendHeader("Cache-Control", "no-store");
-    server.send_P(200, "text/html; charset=utf-8", indexHtml);
-  });
-  auto handleAlive = []() {
-    server.send(200, "text/plain", "alive");
-  };
-  server.on("/isAlive", HTTP_GET, handleAlive);
-  server.on("/status", HTTP_GET, handleStatus);
-  server.on("/button", HTTP_GET, handleButtonStatus);
+	// HTTP-Geraete-status erzeugen
+	//----------------------------------------------------------------------
+	void handleStatus (void)
+	{
+		String body = String("device=") + deviceName +
+			"\nwifi=" + (WiFi.status() == WL_CONNECTED ? "connected" : "disconnected") +
+			"\nip=" + WiFi.localIP().toString() +
+			"\nstaticIpConfigured=" + (staticIpConfigured ? "ja" : "nein");
+		body += String("\nbuttonPressed=") +
+			(buttonPressed ? "ja" : "nein");
 #if defined(DEVICE_ROLE_FLOW_COIL)
-  server.on("/drehzahl", HTTP_GET, handleFlowRate);
-  server.on("/setcoil", HTTP_GET, handleSetCoil);
+		body += String("\nflowPulses=") + String(pulseCountSnapshot()) +
+			"\nflowFrequencyHz=" + String(flowFrequencyHz, 1) + " Hz" +
+			"\nflowFrequencyMinHz=" + String(flowFrequencyMinHz, 1) + " Hz" +
+			"\nflowFrequencyMaxHz=" + String(flowFrequencyMaxHz, 1) + " Hz" +
+			"\ncoilOn=" + (coilIsOn() ? "ja" : "nein") +
+			"\ncoilTimerActive=" + (coilTimerActive ? "ja" : "nein") +
+			"\ncoilRemainingSeconds=" + String(coilRemainingSeconds()) +
+			"\ncoilRestartRemainingSeconds=" + String(coilRestartRemainingSeconds());
 #endif
-  server.onNotFound([]() {
-    server.send(404, "text/plain; charset=utf-8", "Nicht gefunden");
-  });
-  server.begin();
+		server.send(200, "text/plain; charset=utf-8", body);
+	}
+	//----------------------------------------------------------------------
 
-}
+	// HTTP-Tasterstatus erzeugen
+	//----------------------------------------------------------------------
+	void handleButtonStatus (void)
+	{
+		server.send(200, "text/plain; charset=utf-8",
+			buttonPressed ? "ja" : "nein");
+	}
+	//----------------------------------------------------------------------
 
-void loop() {
-  server.handleClient();
-  updateButton();
 #if defined(DEVICE_ROLE_FLOW_COIL)
-  updateFlowRate();
-  if (coilTimerActive) {
-    if (static_cast<int32_t>(coilOffAtMs - millis()) <= 0) {
-      stopCoilTimer();
-    }
-  }
+	// HTTP-Durchflussrate erzeugen
+	//----------------------------------------------------------------------
+	void handleFlowRate (void)
+	{
+		server.send(200, "text/plain; charset=utf-8",
+			String(flowFrequencyHz, 1) + " Hz");
+	}
+	//----------------------------------------------------------------------
+
+	// HTTP-Mindestdrehzahl erzeugen
+	//----------------------------------------------------------------------
+	void handleFlowRateMin (void)
+	{
+		server.send(200, "text/plain; charset=utf-8",
+			String(flowFrequencyMinHz, 1) + " Hz");
+	}
+	//----------------------------------------------------------------------
+
+	// HTTP-Maximaldrehzahl erzeugen
+	//----------------------------------------------------------------------
+	void handleFlowRateMax (void)
+	{
+		server.send(200, "text/plain; charset=utf-8",
+			String(flowFrequencyMaxHz, 1) + " Hz");
+	}
+	//----------------------------------------------------------------------
+
+	// HTTP-Magnetventilbefehl verarbeiten
+	//----------------------------------------------------------------------
+	void handleSetCoil (void)
+	{
+		String state = server.arg("state");
+		state.trim();
+		state.toLowerCase();
+
+		if (state == "on")
+		{
+			const uint32_t restartRemaining = coilRestartRemainingSeconds();
+			if (restartRemaining > 0)
+			{
+				server.send(429, "text/plain; charset=utf-8",
+					"Magnetventil gesperrt: erneutes Einschalten erst in " +
+					String(restartRemaining) + " Sekunden");
+				return;
+			}
+
+			const String secondsArg = server.arg("seconds");
+			char *end = nullptr;
+			const unsigned long seconds = strtoul(secondsArg.c_str(), &end, 10);
+			if (secondsArg.length() == 0 ||
+				end == secondsArg.c_str() ||
+				*end != '\0' ||
+				seconds < 1 ||
+				seconds > 60UL)
+			{
+				server.send(400, "text/plain; charset=utf-8",
+					"Ungueltiger Wert: seconds muss zwischen 1 und 60 liegen");
+				return;
+			}
+			startCoilTimer(static_cast<uint32_t>(seconds));
+		}
+		// Magnetventil ausschalten
+		else if (state == "off")
+		{
+			stopCoilTimer();
+		}
+		// Unbekannten Zustand ablehnen
+		else
+		{
+			server.send(400, "text/plain; charset=utf-8",
+				"Ungueltiger Wert: state muss on oder off sein");
+			return;
+		}
+
+		String response = coilIsOn() ? "Magnetventil ein" : "Magnetventil aus";
+		if (coilTimerActive)
+		{
+			response += " (" + String(coilRemainingSeconds()) + " Sekunden verbleibend)";
+		}
+		server.send(200, "text/plain; charset=utf-8", response);
+	}
+	//----------------------------------------------------------------------
 #endif
-  maintainWifi();
-  yield();
+
+	// Taster entprellen
+	//----------------------------------------------------------------------
+	void updateButton (void)
+	{
+		const bool reading = digitalRead(buttonPin);
+		if (reading != lastButtonReading)
+		{
+			lastButtonChange = millis();
+			lastButtonReading = reading;
+		}
+
+		if (millis() - lastButtonChange >= BUTTON_DEBOUNCE_MS)
+		{
+			buttonPressed = reading == LOW;
+		}
+	}
+	//----------------------------------------------------------------------
+
+	// WLAN-Verbindung aufrechterhalten
+	//----------------------------------------------------------------------
+	void maintainWifi (void)
+	{
+		if (WiFi.status() == WL_CONNECTED)
+		{
+			return;
+		}
+
+		if (millis() - lastWifiAttempt >= WIFI_RETRY_MS)
+		{
+			lastWifiAttempt = millis();
+			WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+		}
+	}
+	//----------------------------------------------------------------------
 }
+
+// Arduino-Setup initialisieren
+//----------------------------------------------------------------------
+void setup (void)
+{
+	pinMode(buttonPin, INPUT_PULLUP);
+#if defined(DEVICE_ROLE_FLOW_COIL)
+	digitalWrite(coilPin, LOW);
+	pinMode(coilPin, OUTPUT);
+	pinMode(flowPin, INPUT_PULLUP);
+	attachInterrupt(digitalPinToInterrupt(flowPin), countFlowPulse, FALLING);
+	lastRateUpdate = millis();
+	lastRatePulseCount = pulseCountSnapshot();
+	lastButtonReading = digitalRead(buttonPin);
+#endif
+
+	WiFi.mode(WIFI_STA);
+	WiFi.persistent(false);
+	WiFi.setAutoReconnect(true);
+	WiFi.setSleepMode(WIFI_NONE_SLEEP);
+	WiFi.hostname(deviceName);
+	WiFi.setOutputPower(20.5f);
+	const IPAddress staticIp(192, 168, 1, staticIpLastOctet);
+	const IPAddress gateway(192, 168, 1, 1);
+	const IPAddress subnet(255, 255, 255, 0);
+	staticIpConfigured = WiFi.config(staticIp, gateway, subnet, gateway);
+	WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+	lastWifiAttempt = millis();
+
+	server.on("/", HTTP_GET, []()
+	{
+		server.sendHeader("Cache-Control", "no-store");
+		server.send_P(200, "text/html; charset=utf-8", indexHtml);
+	});
+	auto handleAlive = []()
+	{
+		server.send(200, "text/plain", "alive");
+	};
+	server.on("/isAlive", HTTP_GET, handleAlive);
+	server.on("/status", HTTP_GET, handleStatus);
+	server.on("/button", HTTP_GET, handleButtonStatus);
+#if defined(DEVICE_ROLE_FLOW_COIL)
+	server.on("/drehzahl", HTTP_GET, handleFlowRate);
+	server.on("/drehzahl/min", HTTP_GET, handleFlowRateMin);
+	server.on("/drehzahl/max", HTTP_GET, handleFlowRateMax);
+	server.on("/setcoil", HTTP_GET, handleSetCoil);
+#endif
+	server.onNotFound([]()
+	{
+		server.send(404, "text/plain; charset=utf-8", "Nicht gefunden");
+	});
+	server.begin();
+}
+//----------------------------------------------------------------------
+
+// Arduino-Hauptschleife ausfuehren
+//----------------------------------------------------------------------
+void loop (void)
+{
+	server.handleClient();
+	updateButton();
+#if defined(DEVICE_ROLE_FLOW_COIL)
+	updateFlowRate();
+	if (coilTimerActive && static_cast<int32_t>(coilOffAtMs - millis()) <= 0)
+	{
+		stopCoilTimer();
+	}
+#endif
+	maintainWifi();
+	yield();
+}
+//----------------------------------------------------------------------
