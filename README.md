@@ -43,6 +43,7 @@ Die HTTP-Aufrufe sind für ein vertrauenswürdiges lokales WLAN gedacht und verw
 | `GET /isAlive` | HTTP 200 mit `alive` |
 | `GET /button` | Tasterstatus als `ja` oder `nein` |
 | `GET /drehzahl` | Frequenz im Durchflussprofil, beispielsweise `12.0 Hz` |
+| `GET /drehzahl/mittel` | Gleitender Mittelwert der Frequenz der letzten 60 Sekunden |
 | `GET /drehzahl/min` | Minimal gemessene Frequenz seit dem Start |
 | `GET /drehzahl/max` | Maximal gemessene Frequenz seit dem Start |
 | `GET /setcoil?state=on&seconds=<1-60>` | Magnetventil für 1 bis 60 Sekunden einschalten |
@@ -68,6 +69,7 @@ Der Faktor lässt sich im Webinterface einstellen oder mit `factor` per HTTP üb
 | `404` | Angeforderte Route nicht vorhanden |
 
 Die Frequenz ist ein Impulswert pro Sekunde und wird in Intervallen von ungefähr einer Sekunde berechnet.
+Der Mittelwert enthält die letzten 60 Messintervalle, einschließlich Intervalle ohne Durchfluss (0 Hz).
 Ohne Sensor-Kalibrierfaktor ist daraus keine Durchflussmenge in L/min ableitbar.
 
 Beispielaufrufe:
@@ -75,6 +77,7 @@ Beispielaufrufe:
 ```text
 curl http://192.168.1.3/button
 curl http://192.168.1.4/drehzahl
+curl http://192.168.1.4/drehzahl/mittel
 curl http://192.168.1.4/drehzahl/min
 curl http://192.168.1.4/drehzahl/max
 curl "http://192.168.1.4/setcoil?state=on&seconds=60"

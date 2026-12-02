@@ -79,6 +79,7 @@ namespace
   <section id="flowCard" class="card" hidden>
     <h2>Durchflusssensor</h2>
     <div id="flowValue" class="value">— Hz</div>
+    <div id="flowAverage" class="muted">Mittelwert (60 s): — Hz</div>
     <div id="flowMinMax" class="muted">Minimum: — Hz · Maximum: — Hz</div>
   </section>
   <section id="valveCard" class="card" hidden>
@@ -115,6 +116,8 @@ namespace
         if (data.flowFrequencyHz) {
           document.getElementById('flowCard').hidden = false;
           document.getElementById('flowValue').textContent = data.flowFrequencyHz;
+          document.getElementById('flowAverage').textContent =
+            'Mittelwert (60 s): ' + data.flowFrequencyAverageHz;
           document.getElementById('flowMinMax').textContent =
             'Minimum: ' + data.flowFrequencyMinHz + ' · Maximum: ' + data.flowFrequencyMaxHz;
         }
@@ -194,6 +197,12 @@ namespace
 	float flowFrequencyHz = 0.0f;
 	float flowFrequencyMinHz = 0.0f;
 	float flowFrequencyMaxHz = 0.0f;
+	constexpr uint8_t FLOW_AVERAGE_SAMPLE_COUNT = 60;
+	float flowFrequencySamples[FLOW_AVERAGE_SAMPLE_COUNT] = {};
+	uint8_t flowAverageSampleIndex = 0;
+	uint8_t flowAverageSampleCount = 0;
+	float flowFrequencyAverageHz = 0.0f;
+	float flowFrequencySampleSum = 0.0f;
 	bool flowMinMaxInitialized = false;
 	uint32_t lastRateUpdate = 0;
 	uint32_t lastRatePulseCount = 0;
@@ -249,6 +258,20 @@ namespace
 
 		const uint32_t count = pulseCountSnapshot();
 		flowFrequencyHz = (count - lastRatePulseCount) * 1000.0f / elapsed;
+		if (flowAverageSampleCount < FLOW_AVERAGE_SAMPLE_COUNT)
+		{
+			++flowAverageSampleCount;
+		}
+		else
+		{
+			flowFrequencySampleSum -= flowFrequencySamples[flowAverageSampleIndex];
+		}
+		flowFrequencySamples[flowAverageSampleIndex] = flowFrequencyHz;
+		flowFrequencySampleSum += flowFrequencyHz;
+		flowAverageSampleIndex =
+			(flowAverageSampleIndex + 1) % FLOW_AVERAGE_SAMPLE_COUNT;
+		flowFrequencyAverageHz =
+			flowFrequencySampleSum / flowAverageSampleCount;
 		if (!flowMinMaxInitialized)
 		{
 			flowFrequencyMinHz = flowFrequencyHz;
@@ -465,6 +488,7 @@ namespace
 #if defined(DEVICE_ROLE_FLOW_COIL)
 		body += String("\nflowPulses=") + String(pulseCountSnapshot()) +
 			"\nflowFrequencyHz=" + String(flowFrequencyHz, 1) + " Hz" +
+			"\nflowFrequencyAverageHz=" + String(flowFrequencyAverageHz, 1) + " Hz" +
 			"\nflowFrequencyMinHz=" + String(flowFrequencyMinHz, 1) + " Hz" +
 			"\nflowFrequencyMaxHz=" + String(flowFrequencyMaxHz, 1) + " Hz" +
 			"\ncoilOn=" + (coilIsOn() ? "ja" : "nein") +
@@ -495,6 +519,15 @@ namespace
 	{
 		server.send(200, "text/plain; charset=utf-8",
 			String(flowFrequencyHz, 1) + " Hz");
+	}
+	//----------------------------------------------------------------------
+
+	// HTTP-Mittlere-Durchflussrate erzeugen
+	//----------------------------------------------------------------------
+	void handleFlowRateAverage (void)
+	{
+		server.send(200, "text/plain; charset=utf-8",
+			String(flowFrequencyAverageHz, 1) + " Hz");
 	}
 	//----------------------------------------------------------------------
 
@@ -700,6 +733,7 @@ void setup (void)
 	server.on("/button", HTTP_GET, handleButtonStatus);
 #if defined(DEVICE_ROLE_FLOW_COIL)
 	server.on("/drehzahl", HTTP_GET, handleFlowRate);
+	server.on("/drehzahl/mittel", HTTP_GET, handleFlowRateAverage);
 	server.on("/drehzahl/min", HTTP_GET, handleFlowRateMin);
 	server.on("/drehzahl/max", HTTP_GET, handleFlowRateMax);
 	server.on("/setcoil", HTTP_GET, handleSetCoil);
