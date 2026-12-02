@@ -6,6 +6,11 @@ Versionierung nach [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unveröffentlicht]
 
+### Hinzugefügt
+- Wiederkehrenden Zufallsmodus mit zufälliger Ein- und Ausschaltzeit für das Magnetventil.
+- Einstellbaren Zufallsfaktor für die Gewichtung von Einschaltzeit und Pause.
+- Dedizierte HTTP-Route `/setzufall` zum Starten des Zufallsmodus mit Faktor.
+
 ### Geändert
 - README und Projektdokumentation an den Diveturtle93-Coding-Styleguide angepasst.
 - Festen IP-Adressbereich und HTTP-Befehle in der Dokumentation beschrieben.

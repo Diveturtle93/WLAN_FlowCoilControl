@@ -46,10 +46,19 @@ Die HTTP-Aufrufe sind für ein vertrauenswürdiges lokales WLAN gedacht und verw
 | `GET /drehzahl/min` | Minimal gemessene Frequenz seit dem Start |
 | `GET /drehzahl/max` | Maximal gemessene Frequenz seit dem Start |
 | `GET /setcoil?state=on&seconds=<1-60>` | Magnetventil für 1 bis 60 Sekunden einschalten |
+| `GET /setzufall?factor=<0.5-4>` | Wiederkehrenden Zufallsmodus mit Gewichtungsfaktor starten; Faktor ist optional und standardmäßig `1` |
 | `GET /setcoil?state=off` | Magnetventil sofort ausschalten |
 | `GET /status` | Status als Zeilen im Format `Schlüssel=Wert` |
 
 Die Befehlsrouten liefern Klartext.
+`/setcoil?state=zufall` und `/setcoil?state=random` bleiben als Aliase verfügbar.
+Im Zufallsmodus wird das Magnetventil für zufällig 1 bis 60 Sekunden eingeschaltet.
+Zwischen Einschaltungen liegt eine zufällige Pause von 1 bis 300 Sekunden; die bestehende
+Neustartsperre von 60 Sekunden bleibt dabei maßgeblich. Der Faktor ist zwischen 0,5 und 4
+einstellbar: `1` ergibt gleichverteilte Werte, höhere Werte bevorzugen längere Einschaltzeiten
+und kürzere Pausen, niedrigere Werte bevorzugen kürzere Einschaltzeiten und längere Pausen.
+Der Faktor lässt sich im Webinterface einstellen oder mit `factor` per HTTP übergeben.
+`state=off` beendet den Modus.
 
 | Statuscode | Bedeutung |
 |---|---|
@@ -69,6 +78,7 @@ curl http://192.168.1.4/drehzahl
 curl http://192.168.1.4/drehzahl/min
 curl http://192.168.1.4/drehzahl/max
 curl "http://192.168.1.4/setcoil?state=on&seconds=60"
+curl "http://192.168.1.4/setzufall?factor=2"
 curl "http://192.168.1.4/setcoil?state=off"
 ```
 

@@ -13,6 +13,9 @@
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
+#if defined(DEVICE_ROLE_FLOW_COIL)
+#include <osapi.h>
+#endif
 
 #include "secrets.h"
 //----------------------------------------------------------------------
@@ -43,6 +46,11 @@ namespace
 	constexpr uint32_t BUTTON_DEBOUNCE_MS = 30;
 	constexpr uint32_t WIFI_RETRY_MS = 15000;
 	constexpr uint32_t COIL_RESTART_DELAY_MS = 60000;
+	constexpr uint32_t COIL_MAX_ON_SECONDS = 60;
+	constexpr uint32_t COIL_RANDOM_MIN_SECONDS = 1;
+	constexpr uint32_t COIL_RANDOM_MAX_SECONDS = 300;
+	constexpr float COIL_RANDOM_FACTOR_MIN = 0.5f;
+	constexpr float COIL_RANDOM_FACTOR_MAX = 4.0f;
 	//----------------------------------------------------------------------
 
 	ESP8266WebServer server(80);
@@ -77,7 +85,10 @@ namespace
     <h2>Magnetventil</h2><div id="valveValue" class="value">—</div>
     <label for="duration">Einschaltdauer (Sekunden)</label>
     <input id="duration" type="number" min="1" max="60" value="60" step="1" inputmode="numeric">
+    <label for="randomFactor">Zufallsfaktor (0,5–4; 1 = neutral)</label>
+    <input id="randomFactor" type="number" min="0.5" max="4" value="1" step="0.1" inputmode="decimal">
     <button id="onButton" type="button">Magnetventil an</button>
+    <button id="randomButton" type="button">Zufallsmodus starten</button>
     <button id="offButton" class="off" type="button">Magnetventil aus</button>
     <p id="reply" class="muted" aria-live="polite"></p>
   </section>
@@ -109,6 +120,7 @@ namespace
         }
         if ('coilOn' in data) {
           document.getElementById('valveCard').hidden = false;
+          const randomActive = data.coilRandomActive === 'ja';
           document.getElementById('valveValue').textContent =
             data.coilOn === 'ja'
               ? 'On' + (Number(data.coilRemainingSeconds) > 0
@@ -117,8 +129,17 @@ namespace
               : 'Off' + (Number(data.coilRestartRemainingSeconds) > 0
                 ? ' · Neustart gesperrt fuer ' + data.coilRestartRemainingSeconds + ' s'
                 : '');
+          if (randomActive) {
+            document.getElementById('valveValue').textContent +=
+              ' · Zufallsmodus (Faktor ' + data.coilRandomFactor + ')' +
+              (Number(data.coilRandomRemainingSeconds) > 0
+                ? ' · naechster Start in ' + data.coilRandomRemainingSeconds + ' s'
+                : '');
+          }
           document.getElementById('onButton').disabled =
-            Number(data.coilRestartRemainingSeconds) > 0;
+            Number(data.coilRestartRemainingSeconds) > 0 || randomActive;
+          document.getElementById('randomButton').textContent =
+            randomActive ? 'Faktor anwenden' : 'Zufallsmodus starten';
         }
       } catch (error) {
         connection.textContent = 'Verbindung zum ESP fehlgeschlagen';
@@ -126,6 +147,7 @@ namespace
     }
     async function command(state) {
       document.getElementById('onButton').disabled = true;
+      document.getElementById('randomButton').disabled = true;
       document.getElementById('offButton').disabled = true;
       try {
         const durationInput = document.getElementById('duration');
@@ -133,21 +155,30 @@ namespace
         if (state === 'on' && (!Number.isInteger(duration) || duration < 1 || duration > 60)) {
           throw new Error('Dauer muss zwischen 1 und 60 Sekunden liegen');
         }
-        const url = '/setcoil?state=' + state +
-          (state === 'on' ? '&seconds=' + encodeURIComponent(duration) : '');
+        const factor = Number(document.getElementById('randomFactor').value);
+        if (state === 'zufall' &&
+          (!Number.isFinite(factor) || factor < 0.5 || factor > 4)) {
+          throw new Error('Zufallsfaktor muss zwischen 0,5 und 4 liegen');
+        }
+        const url = state === 'zufall'
+          ? '/setzufall?factor=' + encodeURIComponent(factor)
+          : '/setcoil?state=' + state +
+            (state === 'on' ? '&seconds=' + encodeURIComponent(duration) : '');
         const response = await fetch(url);
         const message = await response.text();
         if (!response.ok) throw new Error(message);
         reply.textContent = message;
-        await refresh();
       } catch (error) {
         reply.textContent = 'Befehl fehlgeschlagen: ' + error.message;
       } finally {
         document.getElementById('onButton').disabled = false;
+        document.getElementById('randomButton').disabled = false;
         document.getElementById('offButton').disabled = false;
+        await refresh();
       }
     }
     document.getElementById('onButton').addEventListener('click', () => command('on'));
+    document.getElementById('randomButton').addEventListener('click', () => command('zufall'));
     document.getElementById('offButton').addEventListener('click', () => command('off'));
     refresh();
     setInterval(refresh, 1000);
@@ -175,8 +206,13 @@ namespace
 #if defined(DEVICE_ROLE_FLOW_COIL)
 	bool coilTimerActive = false;
 	uint32_t coilOffAtMs = 0;
+	uint32_t coilOnDurationSeconds = 0;
 	bool coilRestartLocked = false;
 	uint32_t coilRestartAllowedAtMs = 0;
+	bool coilRandomModeActive = false;
+	bool coilRandomStartScheduled = false;
+	uint32_t coilRandomStartAtMs = 0;
+	float coilRandomFactor = 1.0f;
 #endif
 	//----------------------------------------------------------------------
 
@@ -257,19 +293,96 @@ namespace
 	{
 		setCoil(true);
 		coilTimerActive = true;
+		coilOnDurationSeconds = seconds;
 		coilOffAtMs = millis() + seconds * 1000UL;
+	}
+	//----------------------------------------------------------------------
+
+	// Zufallszeit in Sekunden ermitteln
+	//----------------------------------------------------------------------
+	float randomUnit (void)
+	{
+		return static_cast<float>(random(0L, 1000000L)) / 1000000.0f;
+	}
+	//----------------------------------------------------------------------
+
+	// Zufallsdauer mit Faktor gewichten
+	//----------------------------------------------------------------------
+	uint32_t randomCoilOnSeconds (void)
+	{
+		const float sample = powf(randomUnit(), 1.0f / coilRandomFactor);
+		return COIL_RANDOM_MIN_SECONDS +
+			static_cast<uint32_t>(sample * COIL_MAX_ON_SECONDS);
+	}
+	//----------------------------------------------------------------------
+
+	// Zufallspause mit Faktor gewichten
+	//----------------------------------------------------------------------
+	uint32_t randomCoilPauseSeconds (void)
+	{
+		const float sample = powf(randomUnit(), coilRandomFactor);
+		return COIL_RANDOM_MIN_SECONDS +
+			static_cast<uint32_t>(sample * COIL_RANDOM_MAX_SECONDS);
+	}
+	//----------------------------------------------------------------------
+
+	// Zufallsfaktor pruefen
+	//----------------------------------------------------------------------
+	bool parseRandomFactor (const String &factorArg, float &factor)
+	{
+		factor = 1.0f;
+		if (factorArg.length() == 0)
+		{
+			return true;
+		}
+
+		char *end = nullptr;
+		const float parsedFactor = strtof(factorArg.c_str(), &end);
+		if (end == factorArg.c_str() ||
+			*end != '\0' ||
+			!(parsedFactor >= COIL_RANDOM_FACTOR_MIN &&
+				parsedFactor <= COIL_RANDOM_FACTOR_MAX))
+		{
+			return false;
+		}
+
+		factor = parsedFactor;
+		return true;
+	}
+	//----------------------------------------------------------------------
+
+	// Naechste zufaellige Einschaltung planen
+	//----------------------------------------------------------------------
+	void scheduleRandomCoilStart (void)
+	{
+		const uint32_t delaySeconds = randomCoilPauseSeconds();
+		coilRandomStartAtMs = millis() + delaySeconds * 1000UL;
+		coilRandomStartScheduled = true;
+	}
+	//----------------------------------------------------------------------
+
+	// Zufallsmodus mit Faktor starten
+	//----------------------------------------------------------------------
+	void startRandomMode (float factor)
+	{
+		coilRandomFactor = factor;
+		coilRandomModeActive = true;
+		if (!coilTimerActive)
+		{
+			scheduleRandomCoilStart();
+		}
 	}
 	//----------------------------------------------------------------------
 
 	// Magnetventiltimer stoppen
 	//----------------------------------------------------------------------
-	void stopCoilTimer (void)
+	void stopCoilTimer (uint32_t restartDelayMs = COIL_RESTART_DELAY_MS)
 	{
 		coilTimerActive = false;
 		coilOffAtMs = 0;
 		setCoil(false);
 		coilRestartLocked = true;
-		coilRestartAllowedAtMs = millis() + COIL_RESTART_DELAY_MS;
+		coilRestartAllowedAtMs = millis() + restartDelayMs;
 	}
 	//----------------------------------------------------------------------
 
@@ -310,6 +423,33 @@ namespace
 		return (static_cast<uint32_t>(remainingMs) + 999) / 1000;
 	}
 	//----------------------------------------------------------------------
+
+	// Verbleibende Zeit bis zur naechsten zufaelligen Einschaltung ermitteln
+	//----------------------------------------------------------------------
+	uint32_t coilRandomRemainingSeconds (void)
+	{
+		if (!coilRandomModeActive || coilTimerActive)
+		{
+			return 0;
+		}
+
+		uint32_t randomRemaining = 0;
+		if (coilRandomStartScheduled)
+		{
+			const int32_t remainingMs =
+				static_cast<int32_t>(coilRandomStartAtMs - millis());
+			if (remainingMs > 0)
+			{
+				randomRemaining =
+					(static_cast<uint32_t>(remainingMs) + 999) / 1000;
+			}
+		}
+		const uint32_t restartRemaining = coilRestartRemainingSeconds();
+		return randomRemaining > restartRemaining
+			? randomRemaining
+			: restartRemaining;
+	}
+	//----------------------------------------------------------------------
 #endif
 
 	// HTTP-Geraete-status erzeugen
@@ -330,7 +470,10 @@ namespace
 			"\ncoilOn=" + (coilIsOn() ? "ja" : "nein") +
 			"\ncoilTimerActive=" + (coilTimerActive ? "ja" : "nein") +
 			"\ncoilRemainingSeconds=" + String(coilRemainingSeconds()) +
-			"\ncoilRestartRemainingSeconds=" + String(coilRestartRemainingSeconds());
+			"\ncoilRestartRemainingSeconds=" + String(coilRestartRemainingSeconds()) +
+			"\ncoilRandomActive=" + (coilRandomModeActive ? "ja" : "nein") +
+			"\ncoilRandomRemainingSeconds=" + String(coilRandomRemainingSeconds()) +
+			"\ncoilRandomFactor=" + String(coilRandomFactor, 2);
 #endif
 		server.send(200, "text/plain; charset=utf-8", body);
 	}
@@ -373,6 +516,32 @@ namespace
 	}
 	//----------------------------------------------------------------------
 
+	// HTTP-Zufallsmodus verarbeiten
+	//----------------------------------------------------------------------
+	void handleSetRandom (void)
+	{
+		String factorArg = server.arg("factor");
+		factorArg.trim();
+		float factor = 1.0f;
+		if (!parseRandomFactor(factorArg, factor))
+		{
+			server.send(400, "text/plain; charset=utf-8",
+				"Ungueltiger Wert: factor muss zwischen 0.5 und 4 liegen");
+			return;
+		}
+
+		startRandomMode(factor);
+		String response =
+			"Zufallsmodus aktiv (Faktor " + String(coilRandomFactor, 2) + ")";
+		if (coilTimerActive)
+		{
+			response += " (" + String(coilRemainingSeconds()) +
+				" Sekunden verbleibend)";
+		}
+		server.send(200, "text/plain; charset=utf-8", response);
+	}
+	//----------------------------------------------------------------------
+
 	// HTTP-Magnetventilbefehl verarbeiten
 	//----------------------------------------------------------------------
 	void handleSetCoil (void)
@@ -380,6 +549,7 @@ namespace
 		String state = server.arg("state");
 		state.trim();
 		state.toLowerCase();
+		const bool randomCommand = state == "zufall" || state == "random";
 
 		if (state == "on")
 		{
@@ -399,28 +569,47 @@ namespace
 				end == secondsArg.c_str() ||
 				*end != '\0' ||
 				seconds < 1 ||
-				seconds > 60UL)
+				seconds > COIL_MAX_ON_SECONDS)
 			{
 				server.send(400, "text/plain; charset=utf-8",
 					"Ungueltiger Wert: seconds muss zwischen 1 und 60 liegen");
 				return;
 			}
+			coilRandomModeActive = false;
+			coilRandomStartScheduled = false;
 			startCoilTimer(static_cast<uint32_t>(seconds));
+		}
+		else if (randomCommand)
+		{
+			String factorArg = server.arg("factor");
+			factorArg.trim();
+			float factor = 1.0f;
+			if (!parseRandomFactor(factorArg, factor))
+			{
+				server.send(400, "text/plain; charset=utf-8",
+					"Ungueltiger Wert: factor muss zwischen 0.5 und 4 liegen");
+				return;
+			}
+			startRandomMode(factor);
 		}
 		// Magnetventil ausschalten
 		else if (state == "off")
 		{
+			coilRandomModeActive = false;
+			coilRandomStartScheduled = false;
 			stopCoilTimer();
 		}
 		// Unbekannten Zustand ablehnen
 		else
 		{
 			server.send(400, "text/plain; charset=utf-8",
-				"Ungueltiger Wert: state muss on oder off sein");
+				"Ungueltiger Wert: state muss on, off oder zufall sein");
 			return;
 		}
 
-		String response = coilIsOn() ? "Magnetventil ein" : "Magnetventil aus";
+		String response = randomCommand
+			? "Zufallsmodus aktiv (Faktor " + String(coilRandomFactor, 2) + ")"
+			: (coilIsOn() ? "Magnetventil ein" : "Magnetventil aus");
 		if (coilTimerActive)
 		{
 			response += " (" + String(coilRemainingSeconds()) + " Sekunden verbleibend)";
@@ -492,6 +681,9 @@ void setup (void)
 	const IPAddress subnet(255, 255, 255, 0);
 	staticIpConfigured = WiFi.config(staticIp, gateway, subnet, gateway);
 	WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+#if defined(DEVICE_ROLE_FLOW_COIL)
+	randomSeed(os_random());
+#endif
 	lastWifiAttempt = millis();
 
 	server.on("/", HTTP_GET, []()
@@ -511,6 +703,7 @@ void setup (void)
 	server.on("/drehzahl/min", HTTP_GET, handleFlowRateMin);
 	server.on("/drehzahl/max", HTTP_GET, handleFlowRateMax);
 	server.on("/setcoil", HTTP_GET, handleSetCoil);
+	server.on("/setzufall", HTTP_GET, handleSetRandom);
 #endif
 	server.onNotFound([]()
 	{
@@ -530,7 +723,26 @@ void loop (void)
 	updateFlowRate();
 	if (coilTimerActive && static_cast<int32_t>(coilOffAtMs - millis()) <= 0)
 	{
-		stopCoilTimer();
+		stopCoilTimer(coilRandomModeActive
+			? coilOnDurationSeconds * 1000UL
+			: COIL_RESTART_DELAY_MS);
+		if (coilRandomModeActive)
+		{
+			scheduleRandomCoilStart();
+		}
+	}
+	if (coilRandomModeActive && !coilTimerActive)
+	{
+		if (!coilRandomStartScheduled)
+		{
+			scheduleRandomCoilStart();
+		}
+		if (static_cast<int32_t>(coilRandomStartAtMs - millis()) <= 0 &&
+			coilRestartRemainingSeconds() == 0)
+		{
+			coilRandomStartScheduled = false;
+			startCoilTimer(randomCoilOnSeconds());
+		}
 	}
 #endif
 	maintainWifi();
