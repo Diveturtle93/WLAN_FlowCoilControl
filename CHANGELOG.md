@@ -7,11 +7,15 @@ Versionierung nach [Semantic Versioning](https://semver.org/lang/de/).
 ## [Unveröffentlicht]
 
 ### Hinzugefügt
+- Konkretes Intervall-Trainingsprogramm mit Aufwärm-, Belastungs-, Pausen- und Abkühlungsabschnitten.
+- Live-Trainingsstatus mit Abschnitt, Zyklus und verbleibender Intervallzeit.
 - Wiederkehrenden Zufallsmodus mit zufälliger Ein- und Ausschaltzeit für das Magnetventil.
 - Einstellbaren Zufallsfaktor für die Gewichtung von Einschaltzeit und Pause.
 - Dedizierte HTTP-Route `/setzufall` zum Starten des Zufallsmodus mit Faktor.
 
 ### Geändert
+- Trainingsoberfläche und Zeitplan auf die vorgegebenen Wiederholungszyklen umgestellt.
+- Trainingszyklen halten die programmierten Aus-Zeiten ein, ohne die allgemeine Neustartsperre zu verändern.
 - README und Projektdokumentation an den Diveturtle93-Coding-Styleguide angepasst.
 - Festen IP-Adressbereich und HTTP-Befehle in der Dokumentation beschrieben.
 

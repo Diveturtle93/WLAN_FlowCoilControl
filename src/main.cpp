@@ -93,6 +93,12 @@ namespace
     <button id="offButton" class="off" type="button">Magnetventil aus</button>
     <p id="reply" class="muted" aria-live="polite"></p>
   </section>
+  <section id="trainingCard" class="card" hidden>
+    <h2>Trainingsprogramm</h2>
+    <button id="trainingStartButton" type="button">Trainingsprogramm starten</button>
+    <button id="trainingStopButton" class="off" type="button">Training beenden</button>
+    <div id="trainingValue" class="value">Bereit</div>
+  </section>
   <script>
     const connection = document.getElementById('connection');
     const reply = document.getElementById('reply');
@@ -123,7 +129,9 @@ namespace
         }
         if ('coilOn' in data) {
           document.getElementById('valveCard').hidden = false;
+          document.getElementById('trainingCard').hidden = false;
           const randomActive = data.coilRandomActive === 'ja';
+          const trainingActive = data.trainingActive === 'ja';
           document.getElementById('valveValue').textContent =
             data.coilOn === 'ja'
               ? 'On' + (Number(data.coilRemainingSeconds) > 0
@@ -140,9 +148,20 @@ namespace
                 : '');
           }
           document.getElementById('onButton').disabled =
-            Number(data.coilRestartRemainingSeconds) > 0 || randomActive;
+            Number(data.coilRestartRemainingSeconds) > 0 || randomActive || trainingActive;
+          document.getElementById('randomButton').disabled = trainingActive;
           document.getElementById('randomButton').textContent =
             randomActive ? 'Faktor anwenden' : 'Zufallsmodus starten';
+          document.getElementById('trainingStartButton').disabled = trainingActive;
+          document.getElementById('trainingStopButton').disabled = !trainingActive;
+          document.getElementById('trainingValue').textContent = trainingActive
+            ? data.trainingPhase + ' · ' +
+              (data.trainingInterval === 'pause'
+                ? 'Pause'
+                : 'Zyklus ' + data.trainingCycle + '/' + data.trainingCycles +
+                  ' · ' + data.trainingInterval) +
+              ' · ' + data.trainingRemainingSeconds + ' s'
+            : 'Bereit';
         }
       } catch (error) {
         connection.textContent = 'Verbindung zum ESP fehlgeschlagen';
@@ -180,9 +199,37 @@ namespace
         await refresh();
       }
     }
+    async function startTraining() {
+      try {
+        const response = await fetch('/training/start');
+        const message = await response.text();
+        if (!response.ok) throw new Error(message);
+        reply.textContent = message;
+      } catch (error) {
+        reply.textContent = 'Training fehlgeschlagen: ' + error.message;
+      } finally {
+        await refresh();
+      }
+    }
+    async function stopTraining() {
+      try {
+        const response = await fetch('/training/stop');
+        const message = await response.text();
+        if (!response.ok) throw new Error(message);
+        reply.textContent = message;
+      } catch (error) {
+        reply.textContent = 'Training fehlgeschlagen: ' + error.message;
+      } finally {
+        await refresh();
+      }
+    }
     document.getElementById('onButton').addEventListener('click', () => command('on'));
     document.getElementById('randomButton').addEventListener('click', () => command('zufall'));
     document.getElementById('offButton').addEventListener('click', () => command('off'));
+    document.getElementById('trainingStartButton').addEventListener('click',
+      () => startTraining());
+    document.getElementById('trainingStopButton').addEventListener('click',
+      () => stopTraining());
     refresh();
     setInterval(refresh, 1000);
   </script>
@@ -222,6 +269,49 @@ namespace
 	bool coilRandomStartScheduled = false;
 	uint32_t coilRandomStartAtMs = 0;
 	float coilRandomFactor = 1.0f;
+	struct TrainingStep
+	{
+		const char *phase;
+		uint8_t onSeconds;
+		uint8_t offSeconds;
+		uint8_t cycles;
+		bool pause;
+	};
+	constexpr TrainingStep TRAINING_STEPS[] =
+	{
+		{"Aufwaermen", 5, 30, 10, false},
+		{"Aufwaermen", 10, 25, 10, false},
+		{"Aufwaermen", 10, 20, 10, false},
+		{"Pause", 0, 60, 1, true},
+		{"Belastung", 15, 30, 15, false},
+		{"Belastung", 15, 25, 15, false},
+		{"Belastung", 15, 20, 15, false},
+		{"Pause", 0, 60, 1, true},
+		{"Belastung", 20, 35, 15, false},
+		{"Belastung", 20, 30, 15, false},
+		{"Belastung", 20, 25, 15, false},
+		{"Pause", 0, 60, 1, true},
+		{"Belastung", 25, 40, 15, false},
+		{"Belastung", 25, 35, 15, false},
+		{"Belastung", 25, 30, 15, false},
+		{"Pause", 0, 60, 1, true},
+		{"Belastung", 35, 60, 15, false},
+		{"Belastung", 35, 50, 15, false},
+		{"Belastung", 35, 45, 15, false},
+		{"Pause", 0, 60, 1, true},
+		{"Abkuehlen", 15, 25, 10, false},
+		{"Abkuehlen", 10, 20, 10, false},
+		{"Abkuehlen", 10, 25, 10, false},
+		{"Abkuehlen", 5, 25, 10, false}
+	};
+	constexpr uint8_t TRAINING_STEP_COUNT =
+		sizeof(TRAINING_STEPS) / sizeof(TRAINING_STEPS[0]);
+	bool trainingActive = false;
+	uint8_t trainingStepIndex = 0;
+	uint8_t trainingCycleIndex = 0;
+	bool trainingIntervalActive = false;
+	bool trainingIntervalCoilOn = false;
+	uint32_t trainingIntervalEndsAtMs = 0;
 #endif
 	//----------------------------------------------------------------------
 
@@ -473,6 +563,135 @@ namespace
 			: restartRemaining;
 	}
 	//----------------------------------------------------------------------
+
+	// Trainingsintervall starten
+	//----------------------------------------------------------------------
+	void startTrainingInterval (bool coilOn, uint32_t seconds)
+	{
+		trainingIntervalCoilOn = coilOn;
+		trainingIntervalActive = true;
+		trainingIntervalEndsAtMs = millis() + seconds * 1000UL;
+
+		if (coilOn)
+		{
+			startCoilTimer(seconds);
+		}
+		else
+		{
+			setCoil(false);
+		}
+	}
+
+	void startTrainingStep (void)
+	{
+		const TrainingStep &step = TRAINING_STEPS[trainingStepIndex];
+		trainingCycleIndex = 0;
+		if (step.pause)
+		{
+			startTrainingInterval(false, step.offSeconds);
+		}
+		else
+		{
+			startTrainingInterval(true, step.onSeconds);
+		}
+	}
+
+	void advanceTrainingStep (void)
+	{
+		++trainingStepIndex;
+		if (trainingStepIndex >= TRAINING_STEP_COUNT)
+		{
+			trainingActive = false;
+			trainingIntervalActive = false;
+			trainingStepIndex = 0;
+			trainingCycleIndex = 0;
+			if (coilTimerActive)
+			{
+				stopCoilTimer();
+			}
+			return;
+		}
+		startTrainingStep();
+	}
+
+	void startTraining (void)
+	{
+		coilRandomModeActive = false;
+		coilRandomStartScheduled = false;
+		if (coilTimerActive)
+		{
+			stopCoilTimer();
+		}
+		trainingActive = true;
+		trainingStepIndex = 0;
+		trainingCycleIndex = 0;
+		startTrainingStep();
+	}
+
+	void stopTraining (void)
+	{
+		trainingActive = false;
+		trainingIntervalActive = false;
+		trainingStepIndex = 0;
+		trainingCycleIndex = 0;
+		stopCoilTimer();
+	}
+
+	void cancelTraining (void)
+	{
+		trainingActive = false;
+		trainingIntervalActive = false;
+		trainingStepIndex = 0;
+		trainingCycleIndex = 0;
+	}
+
+	void updateTraining (void)
+	{
+		if (!trainingActive ||
+			!trainingIntervalActive ||
+			static_cast<int32_t>(trainingIntervalEndsAtMs - millis()) > 0)
+		{
+			return;
+		}
+
+		trainingIntervalActive = false;
+		const TrainingStep &step = TRAINING_STEPS[trainingStepIndex];
+		if (step.pause)
+		{
+			advanceTrainingStep();
+		}
+		else if (trainingIntervalCoilOn)
+		{
+			startTrainingInterval(false, step.offSeconds);
+		}
+		else
+		{
+			++trainingCycleIndex;
+			if (trainingCycleIndex < step.cycles)
+			{
+				startTrainingInterval(true, step.onSeconds);
+			}
+			else
+			{
+				advanceTrainingStep();
+			}
+		}
+	}
+
+	uint32_t trainingRemainingSeconds (void)
+	{
+		if (!trainingActive || !trainingIntervalActive)
+		{
+			return 0;
+		}
+
+		const int32_t remainingMs =
+			static_cast<int32_t>(trainingIntervalEndsAtMs - millis());
+		return remainingMs > 0
+			? (static_cast<uint32_t>(remainingMs) + 999) / 1000
+			: 0;
+	}
+	//----------------------------------------------------------------------
 #endif
 
 	// HTTP-Geraete-status erzeugen
@@ -497,7 +716,18 @@ namespace
 			"\ncoilRestartRemainingSeconds=" + String(coilRestartRemainingSeconds()) +
 			"\ncoilRandomActive=" + (coilRandomModeActive ? "ja" : "nein") +
 			"\ncoilRandomRemainingSeconds=" + String(coilRandomRemainingSeconds()) +
-			"\ncoilRandomFactor=" + String(coilRandomFactor, 2);
+			"\ncoilRandomFactor=" + String(coilRandomFactor, 2) +
+			"\ntrainingActive=" + (trainingActive ? "ja" : "nein");
+		if (trainingActive)
+		{
+			const TrainingStep &step = TRAINING_STEPS[trainingStepIndex];
+			body += String("\ntrainingPhase=") + step.phase +
+				"\ntrainingInterval=" +
+					(step.pause ? "pause" : (trainingIntervalCoilOn ? "an" : "aus")) +
+				"\ntrainingCycle=" + String(trainingCycleIndex + 1) +
+				"\ntrainingCycles=" + String(step.cycles) +
+				"\ntrainingRemainingSeconds=" + String(trainingRemainingSeconds());
+		}
 #endif
 		server.send(200, "text/plain; charset=utf-8", body);
 	}
@@ -553,6 +783,7 @@ namespace
 	//----------------------------------------------------------------------
 	void handleSetRandom (void)
 	{
+		cancelTraining();
 		String factorArg = server.arg("factor");
 		factorArg.trim();
 		float factor = 1.0f;
@@ -575,6 +806,33 @@ namespace
 	}
 	//----------------------------------------------------------------------
 
+	// HTTP-Trainingsprogramm starten
+	//----------------------------------------------------------------------
+	void handleStartTraining (void)
+	{
+		if (trainingActive)
+		{
+			server.send(409, "text/plain; charset=utf-8",
+				"Ein Trainingsprogramm laeuft bereits");
+			return;
+		}
+
+		startTraining();
+		server.send(200, "text/plain; charset=utf-8",
+			"Trainingsprogramm gestartet");
+	}
+	//----------------------------------------------------------------------
+
+	// HTTP-Trainingsprogramm beenden
+	//----------------------------------------------------------------------
+	void handleStopTraining (void)
+	{
+		stopTraining();
+		server.send(200, "text/plain; charset=utf-8",
+			"Training beendet");
+	}
+	//----------------------------------------------------------------------
+
 	// HTTP-Magnetventilbefehl verarbeiten
 	//----------------------------------------------------------------------
 	void handleSetCoil (void)
@@ -586,6 +844,7 @@ namespace
 
 		if (state == "on")
 		{
+			cancelTraining();
 			const uint32_t restartRemaining = coilRestartRemainingSeconds();
 			if (restartRemaining > 0)
 			{
@@ -614,6 +873,7 @@ namespace
 		}
 		else if (randomCommand)
 		{
+			cancelTraining();
 			String factorArg = server.arg("factor");
 			factorArg.trim();
 			float factor = 1.0f;
@@ -628,6 +888,7 @@ namespace
 		// Magnetventil ausschalten
 		else if (state == "off")
 		{
+			cancelTraining();
 			coilRandomModeActive = false;
 			coilRandomStartScheduled = false;
 			stopCoilTimer();
@@ -738,6 +999,8 @@ void setup (void)
 	server.on("/drehzahl/max", HTTP_GET, handleFlowRateMax);
 	server.on("/setcoil", HTTP_GET, handleSetCoil);
 	server.on("/setzufall", HTTP_GET, handleSetRandom);
+	server.on("/training/start", HTTP_GET, handleStartTraining);
+	server.on("/training/stop", HTTP_GET, handleStopTraining);
 #endif
 	server.onNotFound([]()
 	{
@@ -765,6 +1028,7 @@ void loop (void)
 			scheduleRandomCoilStart();
 		}
 	}
+	updateTraining();
 	if (coilRandomModeActive && !coilTimerActive)
 	{
 		if (!coilRandomStartScheduled)

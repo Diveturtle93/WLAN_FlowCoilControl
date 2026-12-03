@@ -49,6 +49,8 @@ Die HTTP-Aufrufe sind für ein vertrauenswürdiges lokales WLAN gedacht und verw
 | `GET /setcoil?state=on&seconds=<1-60>` | Magnetventil für 1 bis 60 Sekunden einschalten |
 | `GET /setzufall?factor=<0.5-4>` | Wiederkehrenden Zufallsmodus mit Gewichtungsfaktor starten; Faktor ist optional und standardmäßig `1` |
 | `GET /setcoil?state=off` | Magnetventil sofort ausschalten |
+| `GET /training/start` | Festes Intervall-Trainingsprogramm starten |
+| `GET /training/stop` | Laufendes Trainingsprogramm beenden |
 | `GET /status` | Status als Zeilen im Format `Schlüssel=Wert` |
 
 Die Befehlsrouten liefern Klartext.
@@ -61,11 +63,48 @@ und kürzere Pausen, niedrigere Werte bevorzugen kürzere Einschaltzeiten und l�
 Der Faktor lässt sich im Webinterface einstellen oder mit `factor` per HTTP übergeben.
 `state=off` beendet den Modus.
 
+Das Trainingsprogramm läuft einmalig und besteht aus Ein-/Aus-Zyklen. Die
+angegebene Zykluszahl zählt vollständige Ein- plus Aus-Intervalle:
+
+| Abschnitt | Ein | Aus | Zyklen |
+|---|---:|---:|---:|
+| Aufwärmen | 5 s | 30 s | 10 |
+| Aufwärmen | 10 s | 25 s | 10 |
+| Aufwärmen | 10 s | 20 s | 10 |
+| Belastung | 15 s | 30 s | 15 |
+| Belastung | 15 s | 25 s | 15 |
+| Belastung | 15 s | 20 s | 15 |
+| Pause | — | 60 s | — |
+| Belastung | 20 s | 35 s | 15 |
+| Belastung | 20 s | 30 s | 15 |
+| Belastung | 20 s | 25 s | 15 |
+| Pause | — | 60 s | — |
+| Belastung | 25 s | 40 s | 15 |
+| Belastung | 25 s | 35 s | 15 |
+| Belastung | 25 s | 30 s | 15 |
+| Pause | — | 60 s | — |
+| Belastung | 35 s | 60 s | 15 |
+| Belastung | 35 s | 50 s | 15 |
+| Belastung | 35 s | 45 s | 15 |
+| Pause | — | 60 s | — |
+| Abkühlen | 15 s | 25 s | 10 |
+| Abkühlen | 10 s | 20 s | 10 |
+| Abkühlen | 10 s | 25 s | 10 |
+| Abkühlen | 5 s | 25 s | 10 |
+
+Im Trainingsmodus wird die Firmware-Neustartsperre zwischen den Zyklen
+übergangen, damit die programmierten Aus-Zeiten eingehalten werden. Die
+maximale Einschaltzeit pro Zyklus bleibt auf höchstens 60 Sekunden begrenzt.
+Das Training kann über die Statusseite beendet werden und wird nach einem
+Neustart nicht automatisch fortgesetzt. Die Durchflussmessung wird nicht als
+Trainingssollwert verwendet; bei eingeschalteten Magnetspulen sind 0 Hz normal.
+
 | Statuscode | Bedeutung |
 |---|---|
 | `200` | Befehl erfolgreich ausgeführt |
 | `400` | `state` oder `seconds` ist ungültig |
 | `429` | Einschalten während der 60-sekündigen Neustartsperre gesperrt |
+| `409` | Trainingsprogramm läuft bereits |
 | `404` | Angeforderte Route nicht vorhanden |
 
 Die Frequenz ist ein Impulswert pro Sekunde und wird in Intervallen von ungefähr einer Sekunde berechnet.
